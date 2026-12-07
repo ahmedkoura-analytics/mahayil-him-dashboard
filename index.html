@@ -203,6 +203,7 @@
       <div class="card wrap"><h3 class="font-black mb-3">الأطباء (ملفات غير مكتملة)</h3><table><thead><tr><th class="l">الطبيب</th><th>الملفات</th></tr></thead><tbody id="auDocs"></tbody></table></div>
     </div>
     <div class="card wrap"><h3 class="font-black mb-3">المراجعون حسب الدفعات</h3><table><thead><tr><th class="l">المراجع</th><th>الملفات</th><th class="l">الأقسام</th></tr></thead><tbody id="auRev"></tbody></table></div>
+    <div class="card wrap"><h3 class="font-black mb-3">الوحدات: الملفات غير المكتملة مقابل الكادر</h3><p class="text-xs text-slate-500 mb-2">عدد الموظفين من كشف كادر التمريض (تقريبي حسب الأقسام المطابقة).</p><table><thead><tr><th class="l">الوحدة</th><th>الملفات</th><th>غير مكتملة</th><th>الكادر</th><th>ملفات لكل موظف</th></tr></thead><tbody id="auUnits"></tbody></table></div>
   </section>
 
   <!-- 08 QR -->
@@ -316,7 +317,8 @@ function handleFile(file) {
     try {
       const wb = XLSX.read(new Uint8Array(e.target.result), { type: 'array', cellDates: false });
       const auditSheet = wb.SheetNames.find(n => n.includes('تدقيق'));
-      if (auditSheet) { AUDIT = parseAudit(wb, auditSheet); return showAudit(file.name); }
+      AUDIT = auditSheet ? parseAudit(wb, auditSheet) : null;
+      ROSTER = wb.Sheets['كادر التمريض'] ? XLSX.utils.sheet_to_json(wb.Sheets['كادر التمريض'], { defval: '' }) : [];
       if (wb.Sheets['إعدادات']) {
         const rows = XLSX.utils.sheet_to_json(wb.Sheets['إعدادات'], { header: 1 });
         const t = Number(rows[1]?.[1]); if (t > 0) S.target = t;
@@ -330,16 +332,17 @@ function handleFile(file) {
         });
         if (Object.keys(m).length) S.deptMap = m;
       }
+      if (!wb.Sheets['سجل المهام'] && auditSheet) { S.source = file.name; return showAudit(file.name); }
       const sheet = wb.Sheets['سجل المهام'] || wb.Sheets[wb.SheetNames[0]];
       const raw = XLSX.utils.sheet_to_json(sheet, { defval: '' });
       const parsed = raw.map(parseRow).filter(Boolean);
       if (!parsed.length) return toast('لم يتم العثور على بيانات مناسبة. الشيتات الموجودة: ' + wb.SheetNames.join('، '), false);
-      AUDIT = null;
       S.rows = ingest(parsed.map((r, i) => r));
       S.source = file.name;
       save();
       refreshAll();
       document.querySelector('[data-tab="director"]').click();
+      if (AUDIT) toast(`تم تحميل ${AUDIT.files.length} ملف تدقيق أيضاً`);
       const skipped = raw.length - parsed.length;
       toast(`تم تحديث اللوحة: ${parsed.length} مهمة${skipped ? ` (تم تجاهل ${skipped} صف فارغ)` : ''}`);
     } catch (err) {
@@ -577,6 +580,7 @@ function renderAll() {
   const d = filtered();
   renderDirector(d); renderOverview(d); renderCompare(d);
   renderStaff(d); renderDaily(d); renderDepartments(d); renderRecords(d);
+  if (AUDIT) renderAudit();
 }
 function refreshAll() { renderAll(); }
 
@@ -700,6 +704,7 @@ function printMonthly() {
 
 // ===================== AUDIT WORKBOOK (سجل تدقيق الملفات) =====================
 let AUDIT = null;
+let ROSTER = []; // كادر التمريض من الكشف
 const normForm = t => t.toUpperCase().replace(/CENERAL/g, 'GENERAL').replace(/\s+/g, ' ').trim();
 function parseAudit(wb, sheetName) {
   const rows = XLSX.utils.sheet_to_json(wb.Sheets[sheetName], { header: 1, defval: '' });
@@ -741,6 +746,7 @@ function renderAudit() {
   const revDepts = {}; F.forEach(f => (revDepts[f.reviewer] = revDepts[f.reviewer] || new Set()).add(f.dept));
   const nurse = F.filter(f => f.nurse && !f.done).length;
   const [tDoc, tRev, tForm] = [top(docMap), top(revMap), top(formMap)];
+  renderUnits(F);
 
   $('auInfo').textContent = `عدد الملفات: ${n} • أكثر طبيب ونموذج وموظف محسوبة من الملف نفسه. الملف لا يحتوي أسماء الممرضات، لذلك لا يمكن حساب أكثر ممرضة.`;
   $('auKpis').innerHTML = [
@@ -760,6 +766,26 @@ function renderAudit() {
     .map(([k, v]) => `<tr><td class="l font-bold">د. ${esc(k)}</td><td class="font-black">${v}</td></tr>`).join('');
   $('auRev').innerHTML = Object.entries(revMap).sort((a, b) => b[1] - a[1])
     .map(([k, v]) => `<tr><td class="l font-bold">${esc(k)}</td><td class="font-black">${v}</td><td class="l text-xs">${esc([...revDepts[k]].join('، '))}</td></tr>`).join('');
+}
+
+
+const normAr = s => String(s).replace(/[أإآ]/g, 'ا').replace(/ة/g, 'ه').replace(/ى/g, 'ي').replace(/\s+/g, '');
+const UNIT_MAP = {
+  'Obstetrics and Gynecology': ['قبل الوالدة', 'بعد الوالدة', 'طواري نساء ووالدة'],
+  'NICU': ['عناية حديثي الوالدة'], 'ICU': ['العناية المركزة'],
+  'Male Medical Ward': ['الباطنية رجال'], 'Female Medical Ward': ['الباطنية نساء'],
+  'Female Surgical Ward': ['الجراحة نساء'], 'Male Surgical Ward': ['الجراحة رجال', 'الجراحه رجال'],
+  'PEDIA': ['الأطفال', 'األطفال']
+};
+function renderUnits(F) {
+  const rows = Object.entries(UNIT_MAP).map(([en, arList]) => {
+    const files = F.filter(f => f.dept === en);
+    const inc = files.filter(f => !f.done).length;
+    const staff = ROSTER.filter(x => arList.some(a => normAr(a) === normAr(x['القسم'] || ''))).length;
+    return { en, n: files.length, inc, staff, ratio: staff ? (inc / staff) : null };
+  }).filter(r => r.n > 0).sort((a, b) => b.inc - a.inc);
+  $('auUnits').innerHTML = rows.length ? rows.map(r => `<tr><td class="l font-bold">${esc(r.en)}</td><td>${r.n}</td><td class="font-black text-amber-700">${r.inc}</td><td>${r.staff || '—'}</td><td>${r.ratio === null ? '—' : fmt(r.ratio, 1)}</td></tr>`).join('')
+    : `<tr><td colspan="5">لا توجد بيانات وحدات</td></tr>`;
 }
 
 // ===================== LIVE SYNC (Chrome / Edge on desktop) =====================
